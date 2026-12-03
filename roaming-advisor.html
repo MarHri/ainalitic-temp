@@ -658,14 +658,9 @@ function esc(s) {
 function costOperatorPackage(pkg, days, neededMB) {
   let cost = 0, providedMB = 0, purchases = 1, sufficient = true, note = "", durationLabel = null;
 
-  // Pure pay-per-MB tariff (no flat fee, no data bundle) — applies regardless of how
-  // the source labelled the fee type, since these rows are a special "no bundle" case.
-  if (pkg.fee == null && pkg.data_mb == null && pkg.overage_eur_per_mb != null) {
-    cost = neededMB * pkg.overage_eur_per_mb;
-    providedMB = neededMB;
-    note = "Pay-per-MB — no bundled data";
-    return { cost, providedMB, purchases, sufficient, note, durationLabel: "pay-per-use" };
-  }
+  // Pure pay-per-MB tariffs (no flat fee, no data bundle, e.g. A1 rest-of-world at €5.11/MB)
+  // are deliberately excluded: nobody would use them for data, and they distort rankings.
+  if (pkg.fee == null && pkg.data_mb == null) return null;
 
   if (pkg.fee_type === "per_day") {
     durationLabel = "billed per day";
@@ -794,7 +789,7 @@ en: {
   footnoteSingle: "Operator prices from A1 / Vivacom / Yettel published roaming tariffs, in EUR. eSIM prices are representative plans researched from provider sites (mid-2026), converted to EUR at approximate FX — always confirm the live price before purchase. \"May be short\" flags packages whose bundled data may not cover the full trip at the selected usage level. Roaming packages from other Bulgarian operators are sold to their own subscribers only, so they're kept separate rather than shown as something you can buy today.",
   tagEsim: "eSIM", tagYours: "Your operator", tagBest: "Best price",
   dataWord: "data", totalTripLabel: "total trip", siteLinkLabel: "site",
-  purchasesLabel: "{n}× purchases", mayBeShort: "may be short",
+  purchasesLabel: "{n}× purchases", mayBeShort: "may be short", payPerMbWarn: "pay-per-MB only (no bundle) — not practical for data use",
   activationWarning: "Must be activated manually before use.<br>It will not apply automatically to your {operator} account.",
   simEmptyOperator: "Pick your operator above to run the simulation.",
   simEmptyNoPackages: "No packages found for {operator} in this dataset.",
@@ -890,7 +885,7 @@ bg: {
   footnoteSingle: "Цените на операторите са от публикуваните роуминг тарифи на А1 / Vivacom / Yettel в сайта на операторите в евро. Цените за eSIM са примерни планове, проучени от сайтовете на доставчиците конвертирани в евро по приблизителен курс — винаги проверявайте актуалната цена преди покупка. „Може да са недостатъчни“ отбелязва пакети, чиито включени данни може да не покрият цялото пътуване при избраното ниво на потребление. Роуминг пакетите на другите български оператори се продават само на техни собствени абонати, затова са показани отделно, а не като нещо, което можете да купите сега.",
   tagEsim: "eSIM", tagYours: "Вашият оператор", tagBest: "Най-добра цена",
   dataWord: "данни", totalTripLabel: "общо за пътуването", siteLinkLabel: "сайт",
-  purchasesLabel: "{n}× покупки", mayBeShort: "може да са недостатъчни",
+  purchasesLabel: "{n}× покупки", mayBeShort: "може да са недостатъчни", payPerMbWarn: "само на МБ (без пакет) — непрактично за данни",
   activationWarning: "Трябва да се активира ръчно преди употреба.<br>Няма да се приложи автоматично към профила ви в {operator}.",
   simEmptyOperator: "Изберете оператор по-горе, за да стартирате симулацията.",
   simEmptyNoPackages: "Няма намерени пакети за {operator} в тази база данни.",
@@ -1229,7 +1224,8 @@ function ticketHTML(opt, isYourOperator, isBest) {
   let meta = `<span>${fmtData(opt.providedMB)} ${t("dataWord")}</span>`;
   if (opt.durationLabel) meta += `<span>· ${esc(opt.durationLabel)}</span>`;
   if (opt.purchases > 1) meta += `<span>· ${t("purchasesLabel", { n: opt.purchases })}</span>`;
-  if (!opt.sufficient) meta += `<span class="short">${ICONS.alert} ${t("mayBeShort")}</span>`;
+  if (opt.impractical) meta += `<span class="short">${ICONS.alert} ${t("payPerMbWarn")}</span>`;
+  else if (!opt.sufficient) meta += `<span class="short">${ICONS.alert} ${t("mayBeShort")}</span>`;
 
   const activationWarning = (isYourOperator && opt.kind === "operator" && NEEDS_ACTIVATION.has(opt.provider))
     ? `<div class="activation-warning">${ICONS.alert} <span>${t("activationWarning", { operator: esc(opt.provider) })}</span></div>`
@@ -1445,8 +1441,8 @@ function computeOperatorCompareStats(days, neededMB) {
     for (const id of available) {
       if (sortKey(perOperator[id]) < sortKey(perOperator[winnerId])) winnerId = id;
     }
-    const costs = available.map(id => perOperator[id].cost);
-    const spread = available.length > 1 ? Math.max(...costs) - Math.min(...costs) : 0;
+    const costs = available.filter(id => !perOperator[id].impractical).map(id => perOperator[id].cost);
+    const spread = costs.length > 1 ? Math.max(...costs) - Math.min(...costs) : 0;
     stats.push({ country, region: COUNTRY_REGION[country], perOperator, winnerId, spread });
   }
   return stats;
@@ -1618,7 +1614,7 @@ function renderCompare(el) {
           if (!entry) return `<td><div class="op-cell na">—</div></td>`;
           const isWinner = op.id === s.winnerId;
           return `<td><div class="op-cell${isWinner ? " winner" : ""}">
-            ${!entry.sufficient ? `<span title="${t("mayBeShort")}">${ICONS.alert}</span>` : ""}
+            ${!entry.sufficient ? `<span title="${t(entry.impractical ? "payPerMbWarn" : "mayBeShort")}">${ICONS.alert}</span>` : ""}
             <span class="op-cost">${fmtEUR(entry.cost)}</span>
           </div></td>`;
         }).join("")}
@@ -1669,8 +1665,11 @@ function renderSimulation(el) {
   });
 
   const winCount = stats.filter(s => s.savings <= 0.01).length;
-  const avgCost = stats.reduce((s, x) => s + x.myBest.cost, 0) / stats.length;
-  const avgSavings = stats.reduce((s, x) => s + Math.max(0, x.savings), 0) / stats.length;
+  // Pay-per-MB-only destinations (e.g. A1 rest-of-world at €5.11/MB) would swamp the averages.
+  const avgBase = stats.filter(x => !x.myBest.impractical);
+  const avgN = avgBase.length || 1;
+  const avgCost = avgBase.reduce((s, x) => s + x.myBest.cost, 0) / avgN;
+  const avgSavings = avgBase.reduce((s, x) => s + Math.max(0, x.savings), 0) / avgN;
 
   let html = `<div class="card">
     <div class="sim-controls">
